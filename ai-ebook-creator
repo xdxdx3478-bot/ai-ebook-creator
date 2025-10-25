@@ -1,0 +1,162 @@
+// AI Ebook Creator – Kompletny Skrypt MVP (Next.js + Stripe + OpenAI + Prisma + Redis + Puppeteer + EPUB)
+
+import { NextApiRequest, NextApiResponse } from "next";
+import { PrismaClient } from "@prisma/client";
+import OpenAI from "openai";
+import Stripe from "stripe";
+import { Worker, QueueScheduler, Queue } from "bullmq";
+import IORedis from "ioredis";
+import fs from "fs";
+import path from "path";
+import puppeteer from "puppeteer";
+import { generate } from "epub-gen";
+import AWS from "aws-sdk";
+import { getSession } from "next-auth/react";
+
+const prisma = new PrismaClient();
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, { apiVersion: "2024-11-01" });
+const redis = new IORedis(process.env.REDIS_URL!);
+const generateQueue = new Queue("ebook-generation", { connection: redis });
+new QueueScheduler("ebook-generation", { connection: redis });
+
+AWS.config.update({
+  accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+  secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+  region: process.env.S3_REGION,
+});
+const s3 = new AWS.S3();
+
+async function uploadToS3(filePath: string, key: string): Promise<string> {
+  const fileContent = fs.readFileSync(filePath);
+  const params = {
+    Bucket: process.env.S3_BUCKET!,
+    Key: key,
+    Body: fileContent,
+    ACL: "public-read",
+  };
+  const res = await s3.upload(params).promise();
+  return res.Location;
+}
+
+function buildHtml(title: string, author: string, chapters: { title: string; content: string }[], coverUrl: string) {
+  return `
+  <html><head><meta charset="utf-8"><style>
+  body { font-family: 'Arial'; line-height: 1.5; margin: 40px; }
+  h1,h2 { color:#222; } img.cover { max-width:100%; margin-bottom:40px; }
+  </style></head><body>
+  <img src="${coverUrl}" class="cover" />
+  <h1>${title}</h1><h3>Author: ${author}</h3>
+  ${chapters.map(ch => `<h2>${ch.title}</h2><p>${ch.content}</p>`).join("")}
+  </body></html>`;
+}
+
+async function renderPdf(html: string, filename: string): Promise<string> {
+  const browser = await puppeteer.launch({ headless: "new" });
+  const page = await browser.newPage();
+  await page.setContent(html, { waitUntil: "networkidle0" });
+  const outputPath = path.join("/tmp", filename);
+  await page.pdf({ path: outputPath, format: "A4", printBackground: true });
+  await browser.close();
+  return outputPath;
+}
+
+async function generateEpubFile(title: string, author: string, chapters: { title: string; content: string }[], filename: string) {
+  const epubPath = path.join("/tmp", filename);
+  await generate({
+    title,
+    author,
+    content: chapters.map(ch => ({ title: ch.title, data: ch.content })),
+    output: epubPath,
+  });
+  return epubPath;
+}
+
+function getPromptTOC(title: string, topic: string, pages: number, lang: string) {
+  return lang === "pl"
+    ? `Jesteś ekspertem w tworzeniu ebooków. Stwórz spis treści dla ebooka "${title}" na temat "${topic}" o długości ${pages} stron. Wypisz tytuły rozdziałów w punktach.`
+    : `You are an expert ebook creator. Create a detailed table of contents for an ebook titled "${title}" about "${topic}" with about ${pages} pages. List chapter titles.`;
+}
+
+function getPromptChapter(title: string, topic: string, chapter: string, index: number, total: number, lang: string) {
+  return lang === "pl"
+    ? `Napisz rozdział ${index}/${total} o tytule "${chapter}" dla ebooka "${title}" na temat "${topic}". Styl profesjonalny, z przykładami, minimum 1000 słów.`
+    : `Write chapter ${index}/${total} titled "${chapter}" for the ebook "${title}" about "${topic}". Use professional tone, include examples, around 1000 words.`;
+}
+
+function getPromptCover(title: string, topic: string, lang: string) {
+  return lang === "pl"
+    ? `Stwórz estetyczną, nowoczesną okładkę ebooka o tytule "${title}" na temat "${topic}".`
+    : `Create a modern, clean ebook cover for the title "${title}" about "${topic}".`;
+}
+
+async function createEbookJob(data: any) {
+  const { ebookId, title, topic, language, pages } = data;
+  await prisma.ebook.update({ where: { id: ebookId }, data: { status: "generating" } });
+  const tocPrompt = getPromptTOC(title, topic, pages, language);
+  const tocRes = await openai.chat.completions.create({ model: "gpt-4o-mini", messages: [{ role: "user", content: tocPrompt }] });
+  const tocText = tocRes.choices[0].message?.content || "";
+  const toc = tocText.split("\n").map(t => t.replace(/^\d+\. /, "").trim()).filter(Boolean);
+  const chapters: { title: string; content: string }[] = [];
+  for (let i = 0; i < toc.length; i++) {
+    const chPrompt = getPromptChapter(title, topic, toc[i], i + 1, toc.length, language);
+    const chRes = await openai.chat.completions.create({ model: "gpt-4o-mini", messages: [{ role: "user", content: chPrompt }], temperature: 0.4, max_tokens: 2000 });
+    const chContent = chRes.choices[0].message?.content || "";
+    chapters.push({ title: toc[i], content: chContent });
+  }
+  const coverPrompt = getPromptCover(title, topic, language);
+  const imgRes = await openai.images.generate({ model: "gpt-image-1", prompt: coverPrompt, size: "1024x1536" });
+  const imgBase = imgRes.data[0].b64_json;
+  const imgBuffer = Buffer.from(imgBase, "base64");
+  const coverPath = path.join("/tmp", `${ebookId}-cover.png`);
+  fs.writeFileSync(coverPath, imgBuffer);
+  const html = buildHtml(title, "AI Author", chapters, `file://${coverPath}`);
+  const pdfPath = await renderPdf(html, `${ebookId}.pdf`);
+  const epubPath = await generateEpubFile(title, "AI Author", chapters, `${ebookId}.epub`);
+  const s3Pdf = await uploadToS3(pdfPath, `ebooks/${ebookId}.pdf`);
+  const s3Epub = await uploadToS3(epubPath, `ebooks/${ebookId}.epub`);
+  const s3Cover = await uploadToS3(coverPath, `covers/${ebookId}.png`);
+  await prisma.ebook.update({ where: { id: ebookId }, data: { status: "ready", s3Url: s3Pdf, coverUrl: s3Cover } });
+  try { fs.unlinkSync(pdfPath); fs.unlinkSync(epubPath); fs.unlinkSync(coverPath); } catch {}
+}
+
+const worker = new Worker("ebook-generation", async job => await createEbookJob(job.data), { connection: redis });
+
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+  if (req.method === "POST") {
+    const session = await getSession({ req });
+    if (!session || !session.user?.email) return res.status(401).json({ error: "Unauthorized" });
+    const { title, topic, language, pages } = req.body;
+    const user = await prisma.user.findUnique({ where: { email: session.user.email } });
+    if (!user) return res.status(404).json({ error: "User not found" });
+    if (user.credits <= 0 && user.role !== "admin") return res.status(402).json({ error: "No credits" });
+    const ebook = await prisma.ebook.create({ data: { userId: user.id, title, topic, language, pages, status: "pending", promptInputs: req.body } });
+    await prisma.user.update({ where: { id: user.id }, data: { credits: { decrement: 1 } } });
+    await generateQueue.add("generate", { ebookId: ebook.id, title, topic, language, pages });
+    return res.status(200).json({ success: true, ebookId: ebook.id });
+  }
+  if (req.method === "GET") {
+    const ebooks = await prisma.ebook.findMany({ orderBy: { createdAt: "desc" } });
+    return res.status(200).json(ebooks);
+  }
+  return res.status(405).end();
+}
+
+// Stripe subscription API
+export async function stripeWebhook(req: NextApiRequest, res: NextApiResponse) {
+  const sig = req.headers["stripe-signature"]!;
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(req.body, sig, process.env.STRIPE_WEBHOOK_SECRET!);
+  } catch (err: any) {
+    console.error("Webhook error:", err);
+    return res.status(400).send(`Webhook Error: ${err.message}`);
+  }
+  if (event.type === "checkout.session.completed") {
+    const session = event.data.object as any;
+    const customerEmail = session.customer_email;
+    const user = await prisma.user.findUnique({ where: { email: customerEmail } });
+    if (user) await prisma.user.update({ where: { id: user.id }, data: { credits: { increment: 10 } } });
+  }
+  res.status(200).end();
+}
